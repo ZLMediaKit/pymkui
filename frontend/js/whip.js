@@ -5,50 +5,49 @@ let whipState = {
     whipUrl: '',
     locationUrl: '',
     isStreaming: false,
+    starting: null,
+    stopping: false,
     initialized: false
 };
 
-async function stopWhipStream() {
+function releaseWhipCapture() {
+    whipState.localStream?.getTracks().forEach(track => track.stop());
+    whipState.peerConnection?.close();
+    whipState.localStream = null;
+    whipState.peerConnection = null;
+    whipState.locationUrl = '';
+    whipState.sessionId = '';
+    whipState.isStreaming = false;
+    whipState.stopping = false;
+    restoreWhipState();
+}
+
+async function stopWhipStream(notify = false) {
+    const { isStreaming, locationUrl } = whipState;
+    if (whipState.stopping || (!isStreaming && !whipState.starting)) return;
+
+    whipState.starting = null;
+    if (isStreaming) {
+        whipState.stopping = true;
+    } else {
+        // 协商中关标签时立即取消采集；若已收到 Location，仍需删除该会话。
+        releaseWhipCapture();
+    }
+
+    let deleteError;
     try {
-        if (whipState.locationUrl) {
-            console.log('发送WHIP停止请求到:', whipState.locationUrl);
-            await fetch(whipState.locationUrl, {
-                method: 'DELETE',
-                credentials: 'include'
-            });
-            whipState.locationUrl = '';
-            whipState.sessionId = '';
-        }
-        
-        if (whipState.localStream) {
-            whipState.localStream.getTracks().forEach(track => track.stop());
-            whipState.localStream = null;
-            const localVideo = document.getElementById('localVideo');
-            if (localVideo) {
-                localVideo.srcObject = null;
-            }
-        }
-        
-        if (whipState.peerConnection) {
-            whipState.peerConnection.close();
-            whipState.peerConnection = null;
-        }
-        
-        whipState.isStreaming = false;
-        
-        const startStreamBtn = document.getElementById('startStream');
-        const stopStreamBtn = document.getElementById('stopStream');
-        if (startStreamBtn) {
-            startStreamBtn.disabled = false;
-        }
-        if (stopStreamBtn) {
-            stopStreamBtn.disabled = true;
-        }
-        
-        console.log('推流已停止');
-        
+        if (locationUrl) await Api.deleteWhipSession(locationUrl);
     } catch (error) {
-        console.error('停止推流失败:', error);
+        deleteError = error;
+        console.warn('WHIP 服务端会话关闭未确认:', error);
+    } finally {
+        if (isStreaming) releaseWhipCapture();
+    }
+
+    if (isStreaming && deleteError) {
+        showToast('本地推流已停止，未确认服务端会话已关闭', 'warning');
+    } else if (notify && isStreaming) {
+        showToast('推流已停止', 'success');
     }
 }
 
@@ -57,9 +56,8 @@ function restoreWhipState() {
     const startStreamBtn = document.getElementById('startStream');
     const stopStreamBtn = document.getElementById('stopStream');
     
-    if (whipState.localStream && localVideo) {
+    if (localVideo) {
         localVideo.srcObject = whipState.localStream;
-        console.log('恢复本地预览成功');
     }
     
     if (startStreamBtn && stopStreamBtn) {
@@ -96,9 +94,10 @@ function initWhipStreaming() {
         console.log('更新推流地址:', whipState.whipUrl);
     };
     
-    const initDeviceSelection = async () => {
+    const initDeviceSelection = async (attempt) => {
         try {
             let devices = await navigator.mediaDevices.enumerateDevices();
+            if (attempt && whipState.starting !== attempt) return;
             
             const hasPermission = devices.some(device => device.label);
             
@@ -157,6 +156,7 @@ function initWhipStreaming() {
             }
             
         } catch (error) {
+            if (attempt && whipState.starting !== attempt) return;
             console.error('设备枚举失败:', error);
             showToast('无法枚举设备', 'error');
         }
@@ -172,6 +172,9 @@ function initWhipStreaming() {
             return;
         }
 
+        if (whipState.starting || whipState.isStreaming || whipState.stopping) return;
+        const attempt = Symbol();
+        whipState.starting = attempt;
         try {
             console.log('开始推流...');
             
@@ -187,7 +190,9 @@ function initWhipStreaming() {
                     });
                     tempStream.getTracks().forEach(track => track.stop());
                     
-                    await initDeviceSelection();
+                    if (whipState.starting !== attempt) return;
+                    await initDeviceSelection(attempt);
+                    if (whipState.starting !== attempt) return;
                     
                     videoDevice = document.getElementById('videoDevice').value;
                     audioDevice = document.getElementById('audioDevice').value;
@@ -197,6 +202,7 @@ function initWhipStreaming() {
                         return;
                     }
                 } catch (error) {
+                    if (whipState.starting !== attempt) return;
                     console.error('获取设备权限失败:', error);
                     showToast('无法访问摄像头或麦克风，请检查权限设置', 'error');
                     return;
@@ -206,10 +212,15 @@ function initWhipStreaming() {
             console.log('使用视频设备:', videoDevice, '音频设备:', audioDevice);
             
             console.log('正在获取本地媒体流...');
-            whipState.localStream = await navigator.mediaDevices.getUserMedia({
+            const stream = await navigator.mediaDevices.getUserMedia({
                 video: { deviceId: videoDevice ? { exact: videoDevice } : true },
                 audio: audioDevice ? { deviceId: { exact: audioDevice } } : true
             });
+            if (whipState.starting !== attempt) {
+                stream.getTracks().forEach(track => track.stop());
+                return;
+            }
+            whipState.localStream = stream;
             console.log('成功获取本地媒体流，轨道数:', whipState.localStream.getTracks().length);
             
             const localVideo = document.getElementById('localVideo');
@@ -229,8 +240,8 @@ function initWhipStreaming() {
                 }
             };
             
-            whipState.peerConnection.onconnectionstatechange = () => {
-                console.log('PeerConnection状态:', whipState.peerConnection.connectionState);
+            whipState.peerConnection.onconnectionstatechange = event => {
+                console.log('PeerConnection状态:', event.target.connectionState);
             };
             
             whipState.localStream.getTracks().forEach(track => {
@@ -240,13 +251,16 @@ function initWhipStreaming() {
             
             console.log('正在生成SDP offer...');
             const offer = await whipState.peerConnection.createOffer();
+            if (whipState.starting !== attempt) return;
             console.log('SDP offer生成成功');
             await whipState.peerConnection.setLocalDescription(offer);
+            if (whipState.starting !== attempt) return;
             console.log('本地SDP设置成功');
             
             console.log('发送WHIP请求到:', whipState.whipUrl);
             console.log('SDP内容长度:', offer.sdp.length);
-            const response = await fetch(whipState.whipUrl, {
+            const requestUrl = whipState.whipUrl;
+            const response = await fetch(requestUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/sdp'
@@ -270,18 +284,29 @@ function initWhipStreaming() {
                 throw new Error('WHIP服务器未返回Location头');
             }
             
-            whipState.locationUrl = location;
+            const sessionUrl = new URL(location, response.url || requestUrl).href;
+            if (whipState.starting !== attempt) {
+                try {
+                    await Api.deleteWhipSession(sessionUrl);
+                } catch (error) {
+                    console.warn('取消后删除 WHIP 会话失败:', error);
+                }
+                return;
+            }
+            whipState.locationUrl = sessionUrl;
             
             whipState.sessionId = location.split('/').pop();
             console.log('获取到session ID:', whipState.sessionId);
             console.log('保存Location URL:', whipState.locationUrl);
             
             const answerSDP = await response.text();
+            if (whipState.starting !== attempt) return;
             console.log('SDP answer长度:', answerSDP.length);
             await whipState.peerConnection.setRemoteDescription(new RTCSessionDescription({
                 type: 'answer',
                 sdp: answerSDP
             }));
+            if (whipState.starting !== attempt) return;
             console.log('远程SDP设置成功');
             
             whipState.isStreaming = true;
@@ -292,25 +317,17 @@ function initWhipStreaming() {
             console.log('推流已成功开始');
             
         } catch (error) {
+            if (whipState.starting !== attempt) return;
             console.error('开始推流失败:', error);
             showToast('开始推流失败: ' + error.message, 'error');
-            if (whipState.localStream) {
-                whipState.localStream.getTracks().forEach(track => track.stop());
-                whipState.localStream = null;
-            }
-            if (whipState.peerConnection) {
-                whipState.peerConnection.close();
-                whipState.peerConnection = null;
-            }
-            whipState.isStreaming = false;
+            stopWhipStream();
+        } finally {
+            if (whipState.starting === attempt) whipState.starting = null;
         }
     };
-    
-    const stopStream = async () => {
-        await stopWhipStream();
-        showToast('推流已停止', 'success');
-    };
-    
+
+    const stopStream = () => stopWhipStream(true);
+
     const initEventListeners = () => {
         console.log('开始初始化事件监听器...');
         

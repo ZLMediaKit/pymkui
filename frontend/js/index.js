@@ -133,7 +133,7 @@ function closeTab(pageName, event) {
             const el = document.getElementById(id);
             if (el) el.remove();
         });
-    } else if (pageName === 'whip' && typeof whipState !== 'undefined' && whipState.isStreaming) {
+    } else if (pageName === 'whip' && typeof stopWhipStream === 'function') {
         console.log('关闭whip标签页，停止推流...');
         stopWhipStream();
     } else if (pageName === 'dashboard' && typeof cleanupDashboard === 'function') {
