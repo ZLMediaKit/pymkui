@@ -71,6 +71,21 @@ const Api = {
         }
     },
 
+    async deleteWhipSession(locationUrl) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+            const response = await fetch(locationUrl, {
+                method: 'DELETE',
+                credentials: 'include',
+                signal: controller.signal
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        } finally {
+            clearTimeout(timeout);
+        }
+    },
+
     md5(text) {
         function rotateLeft(lValue, iShiftBits) {
             return (lValue << iShiftBits) | (lValue >>> (32 - iShiftBits));
