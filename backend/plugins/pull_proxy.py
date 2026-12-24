@@ -33,12 +33,7 @@ class PullProxyOnDemand(PluginBase):
         stream = args.get("stream", "")
 
         try:
-            db.cursor.execute(
-                "SELECT * FROM pull_proxies WHERE vhost=? AND app=? AND stream=? AND on_demand=1",
-                (vhost, app, stream)
-            )
-            row = db.cursor.fetchone()
-            proxy = dict(row) if row else None
+            proxy = db.find_pull_proxy_with_urls(vhost, app, stream, on_demand_only=True)
         except Exception as e:
             mk_logger.log_warn(f"[pull_proxy_on_demand] 查询数据库失败: {e}")
             proxy = None
@@ -47,7 +42,7 @@ class PullProxyOnDemand(PluginBase):
             return False
 
         pid = proxy.get("id")
-        proxy_urls = db.get_proxy_urls(pid)
+        proxy_urls = proxy['urls']
         first_url  = proxy_urls[0] if proxy_urls else {}
         url        = first_url.get("url", "")
         url_params = first_url.get("params", {})
@@ -109,20 +104,15 @@ class PullProxyFailover(PluginBase):
             if not app or not stream:
                 return False
 
-            db.cursor.execute(
-                "SELECT * FROM pull_proxies WHERE vhost=? AND app=? AND stream=?",
-                (vhost, app, stream)
-            )
-            row = db.cursor.fetchone()
-            if not row:
+            proxy = db.find_pull_proxy_with_urls(vhost, app, stream)
+            if not proxy:
                 return False
 
-            proxy = dict(row)
             pid   = proxy.get("id")
             if not pid:
                 return False
 
-            proxy_urls = db.get_proxy_urls(int(pid))
+            proxy_urls = proxy['urls']
             if len(proxy_urls) <= 1:
                 return False
 
@@ -172,22 +162,19 @@ class PullProxyRestore(PluginBase):
         from py_http_api import db
 
         try:
-            proxies = db.get_all_pull_proxies()
+            proxies = db.get_startup_pull_proxies_with_urls()
         except Exception as e:
             mk_logger.log_warn(f"[pull_proxy_restore] 读取数据库失败: {e}")
             return False
 
         count = 0
         for proxy in proxies:
-            if proxy.get("on_demand", 0):
-                continue
-
             proxy_id = proxy.get("id")
             vhost  = proxy.get("vhost")  or "__defaultVhost__"
             app    = proxy.get("app",    "")
             stream = proxy.get("stream", "")
 
-            proxy_urls = db.get_proxy_urls(proxy_id)
+            proxy_urls = proxy['urls']
             first_url  = proxy_urls[0] if proxy_urls else {}
             url        = first_url.get("url", "")
             url_params = first_url.get("params", {})
