@@ -4,7 +4,9 @@ Database management module for PyMKUI
 import os
 import sqlite3
 import json
+from contextlib import closing, contextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 import config
 import mk_logger
@@ -728,27 +730,67 @@ class Database:
             print(f"Failed to delete pull proxy: {e}")
             return False
 
+    @contextmanager
+    def _pull_proxy_reader(self):
+        """每次插件回调独立读取，代理记录和地址使用同一个读事务。"""
+        uri = Path(self.db_path).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute('BEGIN')
+            yield connection
+
+    def find_pull_proxy_with_urls(self, vhost: str, app: str, stream: str,
+                                  *, on_demand_only: bool = False) -> Optional[Dict[str, Any]]:
+        """按流查找拉流代理及其地址，供事件回调使用。"""
+        query = 'SELECT * FROM pull_proxies WHERE vhost = ? AND app = ? AND stream = ?'
+        if on_demand_only:
+            query += ' AND on_demand = 1'
+
+        with self._pull_proxy_reader() as connection:
+            row = connection.execute(query, (vhost, app, stream)).fetchone()
+            if row is None:
+                return None
+            proxy = dict(row)
+            with closing(connection.cursor()) as cursor:
+                proxy['urls'] = self._read_proxy_urls(cursor, proxy['id'])
+            return proxy
+
+    def get_startup_pull_proxies_with_urls(self) -> List[Dict[str, Any]]:
+        """读取需要在启动时恢复的代理及其地址。"""
+        with self._pull_proxy_reader() as connection:
+            rows = connection.execute(
+                'SELECT * FROM pull_proxies WHERE on_demand = 0 OR on_demand IS NULL '
+                'ORDER BY created_at DESC'
+            ).fetchall()
+            proxies = [dict(row) for row in rows]
+            with closing(connection.cursor()) as cursor:
+                for proxy in proxies:
+                    proxy['urls'] = self._read_proxy_urls(cursor, proxy['id'])
+            return proxies
+
     # ==================== 多地址管理 ====================
+
+    @staticmethod
+    def _read_proxy_urls(cursor: sqlite3.Cursor, proxy_id: int) -> List[Dict[str, Any]]:
+        cursor.execute(
+            'SELECT * FROM pull_proxy_urls WHERE proxy_id = ? ORDER BY priority ASC, id ASC',
+            (proxy_id,)
+        )
+        result = []
+        for row in cursor.fetchall():
+            item = dict(row)
+            try:
+                item['params'] = json.loads(item.get('params') or '{}')
+            except (TypeError, ValueError):
+                item['params'] = {}
+            result.append(item)
+        return result
 
     def get_proxy_urls(self, proxy_id: int) -> List[Dict[str, Any]]:
         """获取某个代理的所有地址，按 priority 升序，params 字段自动反序列化为 dict"""
         try:
-            cur = self._cursor()
-            cur.execute(
-                'SELECT * FROM pull_proxy_urls WHERE proxy_id = ? ORDER BY priority ASC, id ASC',
-                (proxy_id,)
-            )
-            rows = cur.fetchall()
-            columns = [d[0] for d in cur.description]
-            result = []
-            for row in rows:
-                item = dict(zip(columns, row))
-                try:
-                    item['params'] = json.loads(item.get('params') or '{}')
-                except Exception:
-                    item['params'] = {}
-                result.append(item)
-            return result
+            with closing(self._cursor()) as cursor:
+                return self._read_proxy_urls(cursor, proxy_id)
         except sqlite3.Error as e:
             mk_logger.log_warn(f"Failed to get proxy urls: {e}")
             return []
